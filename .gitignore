@@ -1,0 +1,6 @@
+*.dmp
+*.bin
+*.meta
+__pycache__/
+sober_locator
+selfdump.so
