@@ -1,85 +1,80 @@
 # sober-memory-reader
 
-Memory-reader and class-anchor toolkit for the **Sober** Roblox runtime
-(the unofficial Linux runner of the official Android Roblox client).
+read memory and find class vtables in the **Sober** roblox client (the
+android client running on linux).
 
-This is a **research / analysis tool**. It reads process memory and derives
-class anchors (vtables) from the Android client's runtime RTTI — the same
-reconnaissance layer script-executor authors build first. It does not inject
-code, modify the client, or automate gameplay.
+made for anyone poking at sober with gdb / frida / ida — this saves you the
+couple of days it took to figure out where the client actually lives in
+memory and how to get useful anchors out of it.
 
-> Using executors against Roblox violates the Roblox Terms of Use. Know the
-> rules you're working around, and never test against an account you care
-> about (mobile clients enforce local kicks — `AndroidAnticheatKick`,
-> `AndroidEmulatorKick`, `AndroidRootedKick` — see `examples/`).
+## what it does
 
-## What works (verified against the live client)
+- **finds the running client.** sounds trivial, it isn't: the engine
+  (`libroblox.so`, 118MB) is mapped from a *deleted memfd*, so it never shows
+  up by name in `/proc/pid/maps`. the reader matches it by shape instead —
+  an executable mapping ≥90MB backed by memfd.
+- **dumps it.** `/proc/pid/mem` is blocked on the client (sober's watchdog
+  holds a ptrace attachment, so you get EACCES) — so there's also
+  `selfdump.so`, a `LD_PRELOAD` that reads the process's own memory from
+  inside. no permissions needed when you *are* the process.
+- **pulls class vtables out of the engine.** the binary is stripped with no
+  exports, but it kept 14,595 RTTI typeinfo names (`RBX::*`, `Luau::*`).
+  `sober_locator` walks name → type_info → vtable. works on the extracted
+  lib or on a memory dump.
 
-| Capability | How |
-|---|---|
-| Find the running client | The engine maps from a **deleted memfd** — never by the `libroblox.so` name. The reader's signature: an executable mapping ≥ 90 MB whose path contains `memfd`/`deleted`. |
-| Enumerate its memory layout | `/proc/pid/maps` is fully readable — segments, permissions, the whole layout. |
-| Derive class vtables offline | The engine (118 MB, stripped, no exports) retains **14,595 Itanium RTTI typeinfo names** (`RBX::*`, `Luau::*`). `sober_locator` walks name → type_info → vtable on a base-0 image model (NDK r28 uses RELR/packed relocations — at base 0 the file contents are already final). |
-| Self-read from inside the client | `selfdump.so` (`LD_PRELOAD`) snapshots the engine's `PT_LOAD` segments from *inside* the process — self-reads need no permissions. |
-
-## Known limitations (measured, not assumed)
-
-- **`/proc/<pid>/mem` on the running client is `EACCES`**: Sober's watchdog
-  holds a ptrace attachment (one-tracer limit) and sandboxed processes are
-  not dumpable. External readers are blocked by design; the supported path
-  is the in-process reader (`selfdump.so`) or reading the parent relationship.
-- **Sober's launcher sanitizes the client environment**: `LD_PRELOAD` set via
-  `flatpak run --env=...` reaches the sandbox but is stripped when the
-  launcher execs the client (verified via `/proc/pid/maps` — the preload is
-  absent). Delivery therefore needs one of: patching the launcher binary,
-  a launcher-side env hook, or Sober upstream support.
-- The client kills itself ~2 minutes after launch when left at the menu —
-  capture tooling must poll aggressively from launch.
-
-## Usage
+## quick start
 
 ```bash
-# 1. find + dump the running client (launch Sober first, or let the reader launch it)
+# find + dump the running client (launch sober first, or let it launch for you)
 python3 src/sober_reader.py live.dmp
 
-# 2. derive class anchors from the client's library
-#    (extract libroblox.so from the Sober APK, or feed a captured image)
+# derive class anchors from the engine library
 g++ -O2 -o sober_locator src/sober_locator.cpp
-./sober_locator /path/to/libroblox.so        # static (base-0) analysis
-./sober_locator /path/to/dumped_image        # relocated image
-
-# 3. in-process reader (bypasses the ptrace limitation entirely)
-g++ -std=c++17 -O2 -shared -fPIC -o selfdump.so src/selfdump.cpp -ldl -lpthread
-flatpak run --env=LD_PRELOAD=$PWD/selfdump.so --filesystem=$PWD org.vinegarhq.Sober
-# -> engine image + region map written next to the repo
+./sober_locator /path/to/libroblox.so      # extracted from the sober apk
 ```
 
-## Findings included
+the in-process reader (works around the ptrace block entirely):
 
-- `examples/anticheat_kicks_2.750.txt` — the Android client's complete
-  kick/disconnect-reason enum table, auto-derived by restart-disassembly of
-  its registration region (registrar at `+0x1B0EB7A`; every entry is
-  `mov dword [rip+X], <id>` + `lea rdi, <name>` + registrar call).
-  Highlights: `AndroidAnticheatKick` (0x12F), `AndroidEmulatorKick` (0x130),
-  `AndroidRootedKick` (0x131), and a full `DisconnectRemoteAttestation*`
-  family (boot/OS attestation).
+```bash
+g++ -std=c++17 -O2 -shared -fPIC -o selfdump.so src/selfdump.cpp -ldl -lpthread
+flatpak run --env=LD_PRELOAD=$PWD/selfdump.so --filesystem=$PWD org.vinegarhq.Sober
+# engine image + region map land in the repo folder
+```
 
-## Repository layout
+## stuff worth knowing
+
+- **sober's launcher strips `LD_PRELOAD`** before exec'ing the client. yes,
+  on purpose — it's the obvious injection vector. the preload still works on
+  the launcher itself, and patching the launcher to keep the var is easy.
+- **the client has its own anticheat.** I pulled the whole kick table out of
+  it (`examples/anticheat_kicks_2.750.txt`) — kicks are local and instant on
+  android, unlike the delayed windows bans. highlights:
+
+  ```
+  0x12F AndroidAnticheatKick     0x130 AndroidEmulatorKick
+  0x131 AndroidRootedKick        0x132 ScreentimeLockoutKick
+  0x13C+ DisconnectRemoteAttestation* (boot/OS attestation family)
+  ```
+
+- the client kills itself ~2 min after launch when left sitting at the menu.
+  capture tooling needs to poll aggressively from launch.
+- don't be reckless with your main account. kicks are instant but telemetry
+  still goes home — use an alt while testing.
+
+## files
 
 ```
 src/sober_reader.py     process discovery, mapping enumeration, memory dump
-src/sober_locator.cpp   ELF64 + Itanium RTTI chain walker (vtable anchors)
+src/sober_locator.cpp   ELF64 + itanium RTTI chain walker (vtable anchors)
 src/selfdump.cpp        in-process memory reader (LD_PRELOAD delivery)
-examples/               derived data samples
+examples/               derived data (kick table for 2.750.2046)
 ```
 
-## Status
+## status
 
-Research grade. The locator and reader are verified against a live
-2.750.2046 client; the in-process reader is built and delivery-tested up to
-the launcher-sanitization finding above. Contributions welcome —
-especially a clean solution to the client-env sanitization.
+research grade. locator and reader verified against a live 2.750.2046
+client. known open item: static-image vtable resolution needs the android
+packed-relocation (ANDROID_RELA) decoder — the live-image route already
+works without it. PRs welcome, especially that one.
 
-## License
-
-MIT
+MIT — see LICENSE.
